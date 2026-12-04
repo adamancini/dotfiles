@@ -34,6 +34,16 @@ not by the upstream `codebase-memory-mcp install` (which also edits `~/.zshrc`, 
 Upgrade: bump the formula in the tap, then `brew upgrade codebase-memory-mcp && ~/.config/yadm/bootstrap.d/65-codebase-memory.sh`.
 Verify: `~/.config/yadm/bootstrap.d/65-codebase-memory.sh --check`.
 
+### mcp-lazy (lazy start for credentialed MCP servers)
+
+- **Script:** `~/.local/bin/mcp-lazy` (tracked in yadm). Usage: `mcp-lazy -- <real server command...>`
+- **Why:** Claude Code starts every stdio MCP server at session start. Servers wrapped in `pass-exec` would pop the pass-broker dialog on every session. mcp-lazy answers discovery (`server/discover`, `initialize`, `tools/list`, `resources/list`, `subscriptions/listen`) from a cache and spawns the real server on the first tool call.
+- **In use by:** user-scope `grafana` server (`~/.claude.json`, not tracked): `mcp-lazy -- pass-exec -r ... -- env GRAFANA_URL=... uvx mcp-grafana@<ver> --disable-write`
+- **Cache:** `~/.cache/mcp-lazy/<sha of argv>.json`, keyed by protocol version + method. Changing the wrapped command or a Claude Code protocol bump costs one prompt at the next session start, which refills the cache
+- **Debug:** `MCP_LAZY_TRACE=/path/to/file` logs every message
+
+New machine: `claude mcp add-json -s user grafana '{"type":"stdio","command":"/Users/ada/.local/bin/mcp-lazy","args":["--","pass-exec","-r","Grafana MCP read-only token for Claude Code","--env","GRAFANA_SERVICE_ACCOUNT_TOKEN=fleet-infra/grafana.annarchy.net/grafana-mcp-token","--","env","GRAFANA_URL=https://grafana.annarchy.net","uvx","mcp-grafana@2.2.0","--disable-write"]}'`
+
 ### Hookify Rules — NOT USED at user scope
 
 The `hookify` plugin loads rules from `.claude/hookify.*.local.md` **relative to the hook's CWD**, which is the project root when Claude Code runs. User-level rules at `~/.claude/hookify.*.local.md` therefore only fire when CWD happens to be `~`, which is almost never. All previously-tracked user-level hookify rules have been removed. Use native Claude Code hooks in `~/.claude/settings.json` for global enforcement; reserve hookify for per-project rules placed at `<project>/.claude/hookify.*.local.md`.
