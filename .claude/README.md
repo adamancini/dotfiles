@@ -42,7 +42,49 @@ Verify: `~/.config/yadm/bootstrap.d/65-codebase-memory.sh --check`.
 - **Cache:** `~/.cache/mcp-lazy/<sha of argv>.json`, keyed by protocol version + method. Changing the wrapped command or a Claude Code protocol bump costs one prompt at the next session start, which refills the cache
 - **Debug:** `MCP_LAZY_TRACE=/path/to/file` logs every message
 
-New machine: `claude mcp add-json -s user grafana '{"type":"stdio","command":"/Users/ada/.local/bin/mcp-lazy","args":["--","pass-exec","-r","Grafana MCP read-only token for Claude Code","--env","GRAFANA_SERVICE_ACCOUNT_TOKEN=fleet-infra/grafana.annarchy.net/grafana-mcp-token","--","env","GRAFANA_URL=https://grafana.annarchy.net","uvx","mcp-grafana@2.2.0","--disable-write"]}'`
+#### Setting up grafana MCP on a new machine
+
+yadm brings the script, but the server entry lives in `~/.claude.json`, which is not tracked. Do this once per machine.
+
+1. **Prerequisites**
+   - `yadm pull` has run, so `~/.local/bin/mcp-lazy` exists and is executable (`ls -l ~/.local/bin/mcp-lazy`)
+   - `python3` (stdlib only) and `uvx` (Homebrew `uv`) are on PATH
+   - pass-broker is running (bootstrap `45-pass-broker.sh`) and `~/.config/pass-broker/allowlist` contains `fleet-infra/`
+   - The pass entry exists: `ls ~/.password-store/fleet-infra/grafana.annarchy.net/` shows `grafana-mcp-token.gpg`
+2. **Add the server** (user scope). The JSON is built from `$HOME`, so the same command works on macOS (`/Users/ada`) and Linux (`/home/ada`):
+
+   ```zsh
+   claude mcp add-json -s user grafana "$(jq -nc --arg lazy "$HOME/.local/bin/mcp-lazy" '{
+     type: "stdio", command: $lazy, env: {},
+     args: ["--", "pass-exec", "-r", "Grafana MCP read-only token for Claude Code",
+            "--env", "GRAFANA_SERVICE_ACCOUNT_TOKEN=fleet-infra/grafana.annarchy.net/grafana-mcp-token",
+            "--", "env", "GRAFANA_URL=https://grafana.annarchy.net",
+            "uvx", "mcp-grafana@2.2.0", "--disable-write"]}')"
+   ```
+
+   If an entry already exists, run `claude mcp remove grafana -s user` first.
+3. **Fill the cache.** Start one Claude session and approve the pass-broker dialog once. The cache in `~/.cache/mcp-lazy/` is written then, and later sessions start without a prompt. The cache is per machine and is not tracked.
+4. **Verify**
+   - `claude mcp get grafana` shows `Status: ✔ Connected`
+   - Run it again and compare `wc -l < ~/.local/state/pass-broker/audit.log` before and after: it must not grow
+   - In a session, ask for something that calls a grafana tool (for example "list grafana datasources"). That call, and only that call, triggers the dialog
+
+#### Upgrading mcp-grafana
+
+Bump the version in the `args` (`claude mcp remove grafana -s user`, then step 2 with the new version). The cache is keyed by a hash of the full command, so the next session start misses the cache and shows one dialog, which refills it. Old cache files can be deleted: `setopt null_glob; rm -- ~/.cache/mcp-lazy/*.json`.
+
+#### Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| Dialog at every session start again | The cache misses. Trace a health check: `MCP_LAZY_TRACE=/tmp/mcp-lazy.log claude mcp get grafana; cat /tmp/mcp-lazy.log`. A `starting real server` line right after a `recv` shows which request missed. Usual causes: (a) the command in `~/.claude.json` changed (new hash; one approval refills it); (b) Claude Code moved to a new MCP protocol version (cache keys are `<version>\|<method>`; one approval refills it); (c) Claude Code started sending a new discovery method at startup. For (c), add the method to `CACHEABLE` (if the server answers it) or `LOCAL_EMPTY` (if `{}` is a valid answer) in `mcp-lazy` |
+| A dialog appears but the session keeps prompting | The cache file cannot be written. Check that `~/.cache/mcp-lazy/` exists and is writable |
+| Tool call fails with `mcp-lazy: real server failed to start (auth denied?)` | The dialog was denied or timed out, or `pass-exec` failed. Check the last line of `~/.local/state/pass-broker/audit.log`. The next tool call asks again |
+| Tool call fails with `real server exited (N)` | The real server crashed. Run the wrapped command by hand to see its stderr: `pass-exec -r test --env GRAFANA_SERVICE_ACCOUNT_TOKEN=fleet-infra/grafana.annarchy.net/grafana-mcp-token -- env GRAFANA_URL=https://grafana.annarchy.net uvx mcp-grafana@2.2.0 --disable-write` (Ctrl-C after it logs `Starting Grafana MCP server`) |
+| grafana shows `✘ Failed` in `/mcp` | `mcp-lazy` itself did not start: check the `command` path in `~/.claude.json` (`jq '.mcpServers.grafana' ~/.claude.json`), that the file is executable, and that `python3` is on PATH |
+| Tools are missing or outdated after an upgrade | The tool list comes from the cache. Delete the cache file (see Upgrading) and start a session |
+
+**Rollback:** to stop using mcp-lazy, re-add the server with `"command": "pass-exec"` and the args after `"--"` (drop the leading `"--"`). Claude then starts grafana at every session start again, with a dialog each time.
 
 ### Hookify Rules — NOT USED at user scope
 
