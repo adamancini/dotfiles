@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""mcp-lazy: start a stdio MCP server only when it is actually used.
+
+Usage: mcp-lazy -- <real server command...>
+
+Claude Code launches every stdio MCP server at session start and asks it for
+its capabilities and tool list. When the real command needs a secret (e.g. a
+pass-exec approval dialog), that means an auth prompt on every session. This
+proxy answers the discovery traffic from a cache and spawns the real command
+on the first request it cannot answer (tools/call, resources/read, ...).
+
+Handled locally while the real server is down:
+  - initialize / server/discover / tools/list / prompts/list / resources/list /
+    resources/templates/list: from cache (keyed by protocol version + method)
+  - ping, logging/setLevel: empty result
+  - subscriptions/listen (MCP 2026-07-28): acknowledged locally, then handed to
+    the real server once it starts
+  - notifications: dropped
+
+The cache lives in ~/.cache/mcp-lazy/<sha of argv>.json, so changing the
+command (e.g. a version bump) invalidates it. On a cache miss the real server
+starts (one prompt) and its answers are recorded for next time.
+
+Set MCP_LAZY_TRACE=/path/to/file to log every message (debugging).
+"""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import threading
+
+VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+SUB_KEY = "io.modelcontextprotocol/subscriptionId"
+CACHEABLE = {"initialize", "server/discover", "tools/list", "prompts/list",
+             "resources/list", "resources/templates/list"}
+EMPTY_LISTS = {"prompts/list": "prompts", "resources/list": "resources",
+               "resources/templates/list": "resourceTemplates"}
+LOCAL_EMPTY = {"ping", "logging/setLevel"}
+INIT_ID = "mcp-lazy-init"
+
+
+def trace(msg):
+    path = os.environ.get("MCP_LAZY_TRACE")
+    if path:
+        with open(path, "a") as f:
+            f.write(f"{os.getpid()} {msg}\n")
+
+
+def log(msg):
+    print(f"mcp-lazy: {msg}", file=sys.stderr, flush=True)
+    trace(msg)
+
+
+def rpc_error(mid, message):
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": f"mcp-lazy: {message}"}}
+
+
+class Proxy:
+    def __init__(self, argv):
+        self.argv = argv
+        key = hashlib.sha256("\0".join(argv).encode()).hexdigest()[:16]
+        cache_dir = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "mcp-lazy")
+        os.makedirs(cache_dir, exist_ok=True)
+        self.cache_path = os.path.join(cache_dir, f"{key}.json")
+        try:
+            with open(self.cache_path) as f:
+                self.cache = json.load(f)
+        except (OSError, ValueError):
+            self.cache = {}
+        self.out_lock = threading.Lock()
+        self.cache_lock = threading.Lock()
+        self.child = None
+        self.pump = None
+        self.pending = {}           # json(id) -> cache key, for requests forwarded to the child
+        self.session_version = None  # protocol version negotiated via initialize (stateful clients)
+        self.init_params = None      # client's initialize params, replayed to a lazily started child
+        self.initialized = False     # client completed an initialize handshake
+        self.listens = {}            # json(id) -> subscriptions/listen request acked locally
+        self.suppress_acks = set()   # subscription ids whose child-side ack must not reach the client
+        self.init_done = threading.Event()
+        self.init_ok = False
+        self.closing = False
+
+    # -- helpers -------------------------------------------------------------
+    def send_client(self, msg):
+        trace("send " + json.dumps(msg)[:400])
+        with self.out_lock:
+            sys.stdout.write(json.dumps(msg, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+
+    def send_child(self, msg):
+        try:
+            self.child.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
+            self.child.stdin.flush()
+            return True
+        except (BrokenPipeError, ValueError, OSError, AttributeError):
+            return False
+
+    def cache_key(self, msg):
+        meta = (msg.get("params") or {}).get("_meta") or {}
+        version = meta.get(VERSION_KEY)
+        if version is None:
+            if msg.get("method") == "initialize":
+                version = "init:" + str((msg.get("params") or {}).get("protocolVersion"))
+            else:
+                version = "init:" + str(self.session_version)
+        return f"{version}|{msg.get('method')}"
+
+    def store(self, key, result):
+        with self.cache_lock:
+            self.cache[key] = result
+            tmp = self.cache_path + f".{os.getpid()}.tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.cache, f)
+            os.replace(tmp, self.cache_path)
+
+    def child_alive(self):
+        return self.child is not None and self.child.poll() is None
+
+    # -- child lifecycle -----------------------------------------------------
+    def start_child(self):
+        log(f"starting real server: {' '.join(self.argv[:1])} ...")
+        self.init_done.clear()
+        self.init_ok = False
+        try:
+            self.child = subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          text=True, bufsize=1)
+        except OSError as e:
+            log(f"spawn failed: {e}")
+            self.child = None
+            return False
+        self.pump = threading.Thread(target=self.pump_child, args=(self.child,), daemon=True)
+        self.pump.start()
+
+        if self.initialized:  # stateful client: replay the handshake the proxy answered from cache
+            self.send_child({"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize",
+                             "params": self.init_params or {}})
+            self.init_done.wait()
+            if not self.init_ok:
+                return False
+            self.send_child({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        # Hand locally acknowledged subscriptions to the real server.
+        for key, req in list(self.listens.items()):
+            self.suppress_acks.add(key)
+            self.pending[key] = None
+            self.send_child(req)
+        self.listens.clear()
+        return self.child_alive()
+
+    def pump_child(self, child):
+        for line in child.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            mid = msg.get("id")
+            is_response = mid is not None and "method" not in msg
+
+            if is_response and mid == INIT_ID:
+                self.init_ok = "result" in msg
+                self.init_done.set()
+                continue
+            if msg.get("method") == "notifications/subscriptions/acknowledged":
+                sub = json.dumps(((msg.get("params") or {}).get("_meta") or {}).get(SUB_KEY))
+                if sub in self.suppress_acks:
+                    self.suppress_acks.discard(sub)
+                    continue
+            if is_response:
+                key = self.pending.pop(json.dumps(mid), None)
+                if key and key.split("|", 1)[1] in CACHEABLE and "result" in msg:
+                    self.store(key, msg["result"])
+                    if key.endswith("|initialize"):
+                        self.session_version = msg["result"].get("protocolVersion")
+            self.send_client(msg)
+
+        rc = child.wait()
+        self.init_done.set()
+        for key in list(self.pending):
+            self.pending.pop(key, None)
+            if self.closing:
+                continue  # client hung up; nobody to tell
+            self.send_client(rpc_error(json.loads(key), f"real server exited ({rc}); auth denied?"))
+        log(f"real server exited ({rc})")
+
+    # -- client messages -----------------------------------------------------
+    def forward(self, msg):
+        key = None
+        if "id" in msg and "method" in msg:
+            key = json.dumps(msg["id"])
+            self.pending[key] = self.cache_key(msg)
+        if not self.send_child(msg) and key and self.pending.pop(key, None) is not None:
+            self.send_client(rpc_error(msg["id"], "real server is not running"))
+
+    def handle(self, msg):
+        trace(f"recv alive={self.child_alive()} " + json.dumps(msg)[:400])
+        method = msg.get("method")
+        mid = msg.get("id")
+        params = msg.get("params") or {}
+
+        if method == "initialize":
+            self.init_params = params
+        elif method == "notifications/initialized":
+            self.initialized = True
+
+        if self.child_alive():
+            self.forward(msg)
+            return
+
+        # --- real server not running ---
+        if method is None:
+            return  # a response from the client; nothing to route it to
+        if mid is None:
+            if method == "notifications/cancelled":
+                self.listens.pop(json.dumps(params.get("requestId")), None)
+            return  # other notifications are moot without a server
+        if method in LOCAL_EMPTY:
+            self.send_client({"jsonrpc": "2.0", "id": mid, "result": {}})
+            return
+        if method == "subscriptions/listen":
+            key = json.dumps(mid)
+            self.listens[key] = msg
+            self.send_client({"jsonrpc": "2.0", "method": "notifications/subscriptions/acknowledged",
+                              "params": {"_meta": {SUB_KEY: mid},
+                                         "notifications": params.get("notifications") or {}}})
+            return
+
+        key = self.cache_key(msg)
+        if method in CACHEABLE and not params.get("cursor"):
+            with self.cache_lock:
+                cached = self.cache.get(key)
+            if cached is not None:
+                if method == "initialize":
+                    self.session_version = cached.get("protocolVersion")
+                self.send_client({"jsonrpc": "2.0", "id": mid, "result": cached})
+                return
+            # A list the server never answered while discovery is cached: it has none.
+            if method in EMPTY_LISTS and self.cache.get(key.split("|", 1)[0] + "|tools/list"):
+                caps = (self.cache.get(key.split("|", 1)[0] + "|server/discover")
+                        or self.cache.get(key.split("|", 1)[0] + "|initialize") or {}).get("capabilities", {})
+                if method.split("/", 1)[0] not in caps:
+                    self.send_client({"jsonrpc": "2.0", "id": mid, "result": {EMPTY_LISTS[method]: []}})
+                    return
+
+        # Cache miss or a real call: start the server and forward.
+        if method == "initialize":
+            if self.start_child():  # no replay: this initialize is the handshake
+                self.forward(msg)
+            else:
+                self.send_client(rpc_error(mid, "real server failed to start"))
+            return
+        if not self.start_child():
+            self.send_client(rpc_error(mid, "real server failed to start (auth denied?)"))
+            return
+        self.forward(msg)
+
+    def run(self):
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            self.handle(msg)
+        self.closing = True
+        if self.child is not None:
+            try:
+                self.child.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.child.terminate()
+            if self.pump:
+                self.pump.join(timeout=5)
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] == "--":
+        args = args[1:]
+    if not args:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
+    Proxy(args).run()
+
+
+if __name__ == "__main__":
+    main()
