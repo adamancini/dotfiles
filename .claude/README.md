@@ -157,6 +157,7 @@ git clone git@github.com:adamancini/devops-toolkit.git
 - **claude-plugins-official** (anthropics/claude-plugins-official)
 - **claude-code-workflows** (wshobson/agents)
 - **yamlscript** (yaml/yamlscript)
+- **i-have-adhd** (ayghri/i-have-adhd)
 - **devops-toolkit** (adamancini/devops-toolkit) - GitHub-sourced marketplace; installs via the cache like any other marketplace plugin (see "devops-toolkit Plugin Sync" below for the separate dev clone at `plugins/repos/devops-toolkit`)
 
 ### Plugins Available
@@ -170,6 +171,9 @@ All plugins are available but selectively enabled. Enable them per-project as ne
 
 **From superpowers-marketplace:**
 - elements-of-style
+
+**From i-have-adhd:**
+- i-have-adhd (user scope, enabled). ADHD-friendly output shaping. Off until you run `/i-have-adhd`; "stop adhd mode" turns it off. For always-on, `touch ~/.claude/.i-have-adhd-always` (a SessionStart hook then injects the rules).
 
 **From claude-code-workflows:**
 - cicd-automation, cloud-infrastructure, code-documentation

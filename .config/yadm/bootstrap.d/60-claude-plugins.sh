@@ -68,6 +68,7 @@ register_marketplaces() {
         "obra/superpowers-marketplace"
         "wshobson/agents"
         "yaml/yamlscript"
+        "ayghri/i-have-adhd"
         "$DEVOPS_TOOLKIT_MARKETPLACE_SOURCE"
     )
 
@@ -241,6 +242,14 @@ main() {
 
     # Step 4: Install superpowers plugins
     install_superpowers_plugins
+    echo ""
+
+    # Output-shaping skill; does nothing until /i-have-adhd is invoked
+    if claude plugin install "i-have-adhd@i-have-adhd" --scope user 2>&1; then
+        success "i-have-adhd installed"
+    else
+        warn "i-have-adhd installation failed (may already be installed)"
+    fi
     echo ""
 
     # Step 5: Install devops-toolkit
